@@ -95,5 +95,3 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
     if (!FBCheckKey(k, [self uid], &exp)) {
         if (msg) *msg = @"Key inválida para este ID o vencida.";
         return NO;
-    }
-    [[self d] setDouble:exp forKey:kFBExpKey];
