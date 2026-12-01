@@ -238,10 +238,11 @@ static BOOL FBValidateKeyForUserId(NSString *keyString, NSString *userId, NSTime
 @property (nonatomic, strong) UILabel *daysInfoLabel;
 @property (nonatomic, strong) UITextField *keyInput;
 @property (nonatomic, strong) UIButton *activateBtn;
-@property (nonatomic, strong) UIButton *copyUserIdBtn __attribute__((objc_method_family(none)));
+@property (nonatomic, strong) UIButton *copyUserIdBtn;
 @property (nonatomic, strong) UIButton *pasteKeyBtn;
 @property (nonatomic, strong) UIButton *adminBtn;
 @property (nonatomic, strong) UILabel *statusLabel;
+- (UIButton *)copyUserIdBtn __attribute__((objc_method_family(none)));
 @end
 
 @implementation FogonBossIdLockVC
@@ -457,10 +458,10 @@ static BOOL FBValidateKeyForUserId(NSString *keyString, NSString *userId, NSTime
     self.statusLabel.textColor = [UIColor lightGrayColor];
     self.statusLabel.text = @"Verificando key para tu ID...";
 
-    FogongIdLicenseVC_SafeActivate(self, typed);
+    FogonIdLicenseVC_SafeActivate(self, typed);
 }
 
-static void FogongIdLicenseVC_SafeActivate(FogongBossIdLockVC *vc, NSString *typed) {
+static void FogonIdLicenseVC_SafeActivate(FogonBossIdLockVC *vc, NSString *typed) {
     [FogongIdLicenseStore activateKey:typed completion:^(BOOL ok, NSString *msg) {
         dispatch_async(dispatch_get_main_queue(), ^{
             vc.activateBtn.enabled = YES;
@@ -486,126 +487,4 @@ static void FogongIdLicenseVC_SafeActivate(FogongBossIdLockVC *vc, NSString *typ
                                                              preferredStyle:UIAlertControllerStyleAlert];
     [pinAlert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
         tf.placeholder = @"PIN";
-        tf.secureTextEntry = YES;
-        tf.keyboardType = UIKeyboardTypeNumberPad;
-    }];
-
-    [pinAlert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
-    [pinAlert addAction:[UIAlertAction actionWithTitle:@"Entrar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSString *pin = pinAlert.textFields.firstObject.text ?: @"";
-        if ([pin isEqualToString:kFBAdminPin]) {
-            [self presentAdminGenerator];
-        } else {
-            self.statusLabel.textColor = [UIColor systemRedColor];
-            self.statusLabel.text = @"PIN incorrecto.";
-        }
-    }]];
-
-    [self presentViewController:pinAlert animated:YES completion:nil];
-}
-
-- (void)presentAdminGenerator {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Generador por ID (30 días)"
-                                                                 message:@"Genera una key válida SOLO para el ID indicado:"
-                                                          preferredStyle:UIAlertControllerStyleActionSheet];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Generar Key para ESTE ID (30 días)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSTimeInterval exp = [[NSDate date] timeIntervalSince1970] + kFBMonthSeconds;
-        NSString *key = FBGenerateKeyForUserId([FogongIdLicenseStore userId], exp);
-        [UIPasteboard generalPasteboard].string = key;
-        self.keyInput.text = key;
-        self.statusLabel.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-        self.statusLabel.text = [NSString stringWithFormat:@"Key generada y copiada:\n%@", key];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Generar Key para OTRO ID (30 días)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        UIAlertController *idPrompt = [UIAlertController alertControllerWithTitle:@"ID del Usuario"
-                                                                        message:@"Pega o escribe el ID (ej: FB-8K3M9P2Q):"
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [idPrompt addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
-            tf.placeholder = @"FB-XXXXXXXX";
-            tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-        }];
-        [idPrompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
-        [idPrompt addAction:[UIAlertAction actionWithTitle:@"Generar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull act) {
-            NSString *targetId = idPrompt.textFields.firstObject.text ?: @"";
-            if ([targetId length] > 0) {
-                NSTimeInterval exp = [[NSDate date] timeIntervalSince1970] + kFBMonthSeconds;
-                NSString *key = FBGenerateKeyForUserId(targetId, exp);
-                [UIPasteboard generalPasteboard].string = key;
-                self.statusLabel.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-                self.statusLabel.text = [NSString stringWithFormat:@"Key para %@ copiada:\n%@", targetId, key];
-            }
-        }]];
-        [self presentViewController:idPrompt animated:YES completion:nil];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Revocar Acceso Actual" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-        [FogongIdLicenseStore revokeAccess];
-        [self updateDaysLabel];
-        self.statusLabel.textColor = [UIColor systemRedColor];
-        self.statusLabel.text = @"Acceso revocado.";
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-@end
-
-#pragma mark - Activación al Abrir la App
-
-static UIViewController *FBTopVC(void) {
-    UIWindow *win = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [[UIApplication sharedApplication] connectedScenes]) {
-            if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
-                UIWindowScene *ws = (UIWindowScene *)scene;
-                for (UIWindow *w in [ws windows]) {
-                    if ([w isKeyWindow]) {
-                        win = w;
-                        break;
-                    }
-                }
-                if (!win) {
-                    win = [[ws windows] firstObject];
-                }
-                break;
-            }
-        }
-    }
-    if (!win) {
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        win = [[UIApplication sharedApplication] keyWindow];
-        if (!win) {
-            win = [[[UIApplication sharedApplication] windows] firstObject];
-        }
-        #pragma clang diagnostic pop
-    }
-    UIViewController *top = [win rootViewController];
-    while ([top presentedViewController]) {
-        top = [top presentedViewController];
-    }
-    return top;
-}
-
-static void PresentFogonBossIfLocked(void) {
-    if ([FogongIdLicenseStore isLicenseActive]) return;
-    UIViewController *top = FBTopVC();
-    if (!top || [top isKindOfClass:[FogonBossIdLockVC class]]) return;
-
-    FogonBossIdLockVC *vc = [[FogonBossIdLockVC alloc] init];
-    [vc setModalPresentationStyle:UIModalPresentationFullScreen];
-    [top presentViewController:vc animated:NO completion:nil];
-}
-
-__attribute__((constructor))
-static void FogonBossIdInit(void) {
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification * _Nonnull note) {
-        PresentFogonBossIfLocked();
-    }];
-}
+        tf.secureTextEntry =
