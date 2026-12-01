@@ -101,6 +101,7 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
 @end
 
 @interface FBLockVC : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) UIView *box;
 @property (nonatomic, strong) UILabel *idLbl;
 @property (nonatomic, strong) UILabel *daysLbl;
 @property (nonatomic, strong) UITextField *tfKey;
@@ -115,153 +116,160 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     if (@available(iOS 13.0, *)) self.modalInPresentation = YES;
-    self.view.backgroundColor = [UIColor colorWithRed:0.08 green:0.08 blue:0.09 alpha:1.0];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+
+    self.box = [[UIView alloc] init];
+    self.box.translatesAutoresizingMaskIntoConstraints = NO;
+    self.box.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.12 alpha:0.98];
+    self.box.layer.cornerRadius = 16;
+    self.box.layer.borderWidth = 1.0;
+    self.box.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    [self.view addSubview:self.box];
 
     UILabel *t = [[UILabel alloc] init];
     t.translatesAutoresizingMaskIntoConstraints = NO;
     t.text = @"FOGON  BOSS";
     t.textColor = [UIColor whiteColor];
-    t.font = [UIFont systemFontOfSize:34 weight:UIFontWeightBlack];
+    t.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBlack];
     t.textAlignment = NSTextAlignmentCenter;
-    [self.view addSubview:t];
-
-    UIView *card = [[UIView alloc] init];
-    card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor colorWithRed:0.13 green:0.13 blue:0.15 alpha:1.0];
-    card.layer.cornerRadius = 14;
-    [self.view addSubview:card];
+    [self.box addSubview:t];
 
     self.idLbl = [[UILabel alloc] init];
     self.idLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    self.idLbl.text = [FBLicense uid];
+    self.idLbl.text = [NSString stringWithFormat:@"ID: %@", [FBLicense uid]];
     self.idLbl.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-    self.idLbl.font = [UIFont boldSystemFontOfSize:20];
+    self.idLbl.font = [UIFont boldSystemFontOfSize:14];
     self.idLbl.textAlignment = NSTextAlignmentCenter;
-    [card addSubview:self.idLbl];
-
-    self.btnCopy = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.btnCopy.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.btnCopy setTitle:@"Copiar ID" forState:UIControlStateNormal];
-    [self.btnCopy setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.btnCopy.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.24 alpha:1.0];
-    self.btnCopy.layer.cornerRadius = 8;
-    [self.btnCopy addTarget:self action:@selector(doCopy) forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:self.btnCopy];
+    [self.box addSubview:self.idLbl];
 
     self.daysLbl = [[UILabel alloc] init];
     self.daysLbl.translatesAutoresizingMaskIntoConstraints = NO;
     self.daysLbl.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
-    self.daysLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.daysLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     self.daysLbl.textAlignment = NSTextAlignmentCenter;
-    [self.view addSubview:self.daysLbl];
+    [self.box addSubview:self.daysLbl];
 
     self.tfKey = [[UITextField alloc] init];
     self.tfKey.translatesAutoresizingMaskIntoConstraints = NO;
-    self.tfKey.backgroundColor = [UIColor colorWithRed:0.14 green:0.14 blue:0.16 alpha:1.0];
+    self.tfKey.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
     self.tfKey.textColor = [UIColor whiteColor];
+    self.tfKey.font = [UIFont systemFontOfSize:13];
     self.tfKey.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Pon tu key aquí" attributes:@{NSForegroundColorAttributeName:[UIColor grayColor]}];
-    self.tfKey.layer.cornerRadius = 12;
+    self.tfKey.layer.cornerRadius = 9;
     self.tfKey.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
     self.tfKey.autocorrectionType = UITextAutocorrectionTypeNo;
     self.tfKey.delegate = self;
-    self.tfKey.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 1)];
+    self.tfKey.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)];
     self.tfKey.leftViewMode = UITextFieldViewModeAlways;
-    [self.view addSubview:self.tfKey];
+    [self.box addSubview:self.tfKey];
 
     self.btnAct = [UIButton buttonWithType:UIButtonTypeSystem];
     self.btnAct.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.btnAct setTitle:@"Activar Key (30 días)" forState:UIControlStateNormal];
+    [self.btnAct setTitle:@"Activar (30d)" forState:UIControlStateNormal];
     [self.btnAct setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.btnAct.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    self.btnAct.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     self.btnAct.backgroundColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.35 alpha:1.0];
-    self.btnAct.layer.cornerRadius = 12;
+    self.btnAct.layer.cornerRadius = 9;
     [self.btnAct addTarget:self action:@selector(doAct) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.btnAct];
+    [self.box addSubview:self.btnAct];
+
+    self.btnCopy = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.btnCopy.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.btnCopy setTitle:@"ID" forState:UIControlStateNormal];
+    [self.btnCopy setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.btnCopy.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.btnCopy.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.24 alpha:1.0];
+    self.btnCopy.layer.cornerRadius = 8;
+    [self.btnCopy addTarget:self action:@selector(doCopy) forControlEvents:UIControlEventTouchUpInside];
+    [self.box addSubview:self.btnCopy];
 
     self.btnPaste = [UIButton buttonWithType:UIButtonTypeSystem];
     self.btnPaste.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.btnPaste setTitle:@"Pegar Key" forState:UIControlStateNormal];
+    [self.btnPaste setTitle:@"Pegar" forState:UIControlStateNormal];
     [self.btnPaste setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.btnPaste.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
-    self.btnPaste.layer.cornerRadius = 12;
+    self.btnPaste.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.btnPaste.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.24 alpha:1.0];
+    self.btnPaste.layer.cornerRadius = 8;
     [self.btnPaste addTarget:self action:@selector(doPaste) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.btnPaste];
+    [self.box addSubview:self.btnPaste];
 
     self.btnAdmin = [UIButton buttonWithType:UIButtonTypeSystem];
     self.btnAdmin.translatesAutoresizingMaskIntoConstraints = NO;
     [self.btnAdmin setTitle:@"Admin" forState:UIControlStateNormal];
     [self.btnAdmin setTitleColor:[UIColor colorWithRed:0.45 green:0.72 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
-    self.btnAdmin.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
-    self.btnAdmin.layer.cornerRadius = 12;
+    self.btnAdmin.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.btnAdmin.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.24 alpha:1.0];
+    self.btnAdmin.layer.cornerRadius = 8;
     [self.btnAdmin addTarget:self action:@selector(doAdmin) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.btnAdmin];
+    [self.box addSubview:self.btnAdmin];
 
     self.stLbl = [[UILabel alloc] init];
     self.stLbl.translatesAutoresizingMaskIntoConstraints = NO;
     self.stLbl.textColor = [UIColor lightGrayColor];
-    self.stLbl.font = [UIFont systemFontOfSize:13];
+    self.stLbl.font = [UIFont systemFontOfSize:11];
     self.stLbl.textAlignment = NSTextAlignmentCenter;
     self.stLbl.numberOfLines = 0;
-    [self.view addSubview:self.stLbl];
+    [self.box addSubview:self.stLbl];
 
     [NSLayoutConstraint activateConstraints:@[
-        [t.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:54],
-        [t.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [t.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [self.box.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.box.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [self.box.widthAnchor constraintEqualToConstant:300],
 
-        [card.topAnchor constraintEqualToAnchor:t.bottomAnchor constant:22],
-        [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [card.heightAnchor constraintEqualToConstant:92],
+        [t.topAnchor constraintEqualToAnchor:self.box.topAnchor constant:16],
+        [t.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [t.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
 
-        [self.idLbl.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
-        [self.idLbl.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
+        [self.idLbl.topAnchor constraintEqualToAnchor:t.bottomAnchor constant:6],
+        [self.idLbl.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [self.idLbl.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
 
-        [self.btnCopy.topAnchor constraintEqualToAnchor:self.idLbl.bottomAnchor constant:10],
-        [self.btnCopy.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
-        [self.btnCopy.widthAnchor constraintEqualToConstant:110],
-        [self.btnCopy.heightAnchor constraintEqualToConstant:28],
+        [self.daysLbl.topAnchor constraintEqualToAnchor:self.idLbl.bottomAnchor constant:3],
+        [self.daysLbl.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [self.daysLbl.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
 
-        [self.daysLbl.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12],
-        [self.daysLbl.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [self.daysLbl.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [self.tfKey.topAnchor constraintEqualToAnchor:self.daysLbl.bottomAnchor constant:10],
+        [self.tfKey.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [self.tfKey.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
+        [self.tfKey.heightAnchor constraintEqualToConstant:38],
 
-        [self.tfKey.topAnchor constraintEqualToAnchor:self.daysLbl.bottomAnchor constant:14],
-        [self.tfKey.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [self.tfKey.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [self.tfKey.heightAnchor constraintEqualToConstant:48],
+        [self.btnAct.topAnchor constraintEqualToAnchor:self.tfKey.bottomAnchor constant:10],
+        [self.btnAct.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [self.btnAct.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
+        [self.btnAct.heightAnchor constraintEqualToConstant:38],
 
-        [self.btnAct.topAnchor constraintEqualToAnchor:self.tfKey.bottomAnchor constant:14],
-        [self.btnAct.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [self.btnAct.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [self.btnAct.heightAnchor constraintEqualToConstant:48],
+        [self.btnCopy.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:8],
+        [self.btnCopy.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [self.btnCopy.widthAnchor constraintEqualToAnchor:self.btnPaste.widthAnchor],
+        [self.btnCopy.heightAnchor constraintEqualToConstant:32],
 
-        [self.btnPaste.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:12],
-        [self.btnPaste.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [self.btnPaste.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:8],
+        [self.btnPaste.leadingAnchor constraintEqualToAnchor:self.btnCopy.trailingAnchor constant:8],
         [self.btnPaste.widthAnchor constraintEqualToAnchor:self.btnAdmin.widthAnchor],
-        [self.btnPaste.heightAnchor constraintEqualToConstant:44],
+        [self.btnPaste.heightAnchor constraintEqualToConstant:32],
 
-        [self.btnAdmin.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:12],
-        [self.btnAdmin.leadingAnchor constraintEqualToAnchor:self.btnPaste.trailingAnchor constant:12],
-        [self.btnAdmin.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [self.btnAdmin.heightAnchor constraintEqualToConstant:44],
+        [self.btnAdmin.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:8],
+        [self.btnAdmin.leadingAnchor constraintEqualToAnchor:self.btnPaste.trailingAnchor constant:8],
+        [self.btnAdmin.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
+        [self.btnAdmin.heightAnchor constraintEqualToConstant:32],
 
-        [self.stLbl.topAnchor constraintEqualToAnchor:self.btnPaste.bottomAnchor constant:14],
-        [self.stLbl.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [self.stLbl.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24]
+        [self.stLbl.topAnchor constraintEqualToAnchor:self.btnCopy.bottomAnchor constant:8],
+        [self.stLbl.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
+        [self.stLbl.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
+        [self.stLbl.bottomAnchor constraintEqualToAnchor:self.box.bottomAnchor constant:-14]
     ]];
     [self syncDays];
 }
 
 - (void)syncDays {
     NSInteger d = [FBLicense days];
-    self.daysLbl.text = d > 0 ? [NSString stringWithFormat:@"Vigencia activa: %ld días restantes", (long)d] : @"Duración: 30 días • Ligada a tu ID";
+    self.daysLbl.text = d > 0 ? [NSString stringWithFormat:@"Activa: %ld días restantes", (long)d] : @"30 días • Ligada a tu ID";
 }
 
 - (void)doCopy {
     [UIPasteboard generalPasteboard].string = [FBLicense uid];
     self.stLbl.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-    self.stLbl.text = @"Tu ID fue copiado.";
+    self.stLbl.text = @"ID copiado.";
 }
 
 - (void)doPaste {
@@ -365,7 +373,7 @@ static void FBShowLock(void) {
     UIViewController *top = FBTop();
     if (!top || [top isKindOfClass:[FBLockVC class]]) return;
     FBLockVC *vc = [[FBLockVC alloc] init];
-    [vc setModalPresentationStyle:UIModalPresentationFullScreen];
+    [vc setModalPresentationStyle:UIModalPresentationOverCurrentContext];
     [top presentViewController:vc animated:NO completion:nil];
 }
 
