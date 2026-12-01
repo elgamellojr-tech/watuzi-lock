@@ -1,404 +1,575 @@
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
+#import <CommonCrypto/CommonCrypto.h>
 
-static NSString *const kPatchDefaultsDomain = @"com.custom.lockpatches.prefs";
+static NSString *const kFBPrefsDomain       = @"com.fogonboss.idkey.prefs";
+static NSString *const kFBUserIdKey         = @"fb_user_unique_id";
+static NSString *const kFBActivatedKey      = @"fb_activated_key";
+static NSString *const kFBExpiresAtKey      = @"fb_expires_timestamp";
+static NSString *const kFBUnlockedKey       = @"fb_unlocked_state";
 
-@interface PatchItem : NSObject
-@property (nonatomic, copy) NSString *title;
-@property (nonatomic, copy) NSString *key;
-@property (nonatomic, copy) NSString *subtitle;
-+ (instancetype)itemWithTitle:(NSString *)title key:(NSString *)key subtitle:(NSString *)subtitle;
-@end
+// Secreto privado configurado como NSTA
+static NSString *const kFBSecretKey         = @"NSTA";
 
-@implementation PatchItem
-+ (instancetype)itemWithTitle:(NSString *)title key:(NSString *)key subtitle:(NSString *)subtitle {
-    PatchItem *item = [[PatchItem alloc] init];
-    item.title = title;
-    item.key = key;
-    item.subtitle = subtitle;
-    return item;
+// PIN de administrador (solo tú) para gestionar/revocar en el dispositivo
+static NSString *const kFBAdminPin          = @"9090";
+
+// Opcional: si usas un servidor propio para validar y registrar el ID/key
+static NSString *const kFBVerifyEndpoint    = @"";
+
+static const NSTimeInterval kFBMonthSeconds = 30.0 * 24.0 * 60.0 * 60.0;
+
+#pragma mark - Utilidades Criptográficas y Generador de Key por ID
+
+static NSString *FBHexStringFromData(NSData *data) {
+    const unsigned char *bytes = (const unsigned char *)data.bytes;
+    NSMutableString *hex = [NSMutableString stringWithCapacity:data.length * 2];
+    for (NSUInteger i = 0; i < data.length; i++) {
+        [hex appendFormat:@"%02x", bytes[i]];
+    }
+    return [hex uppercaseString];
 }
-@end
 
-@interface PatchStore : NSObject
+// Genera una key vinculada a un userId y a un timestamp de expiración (en segundos epoch)
+// Formato de key: FB-<EXP_HEX>-<HMAC_8_CHARS>
+static NSString *FBGenerateKeyForUserId(NSString *userId, NSTimeInterval expiresAt) {
+    NSString *cleanId = [[userId uppercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    long long expInt = (long long)floor(expiresAt);
+    NSString *expHex = [NSString stringWithFormat:@"%llX", expInt];
+    NSString *message = [NSString stringWithFormat:@"%@|%lld", cleanId, expInt];
+
+    NSData *keyData = [kFBSecretKey dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *msgData = [message dataUsingEncoding:NSUTF8StringEncoding];
+
+    unsigned char hmac[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, keyData.bytes, keyData.length, msgData.bytes, msgData.length, hmac);
+
+    NSData *hmacData = [NSData dataWithBytes:hmac length:CC_SHA256_DIGEST_LENGTH];
+    NSString *sigShort = [FBHexStringFromData(hmacData) substringToIndex:8];
+
+    return [NSString stringWithFormat:@"FB-%@-%@", expHex, sigShort];
+}
+
+static BOOL FBValidateKeyForUserId(NSString *keyString, NSString *userId, NSTimeInterval *outExpiresAt) {
+    NSString *trimmed = [[keyString uppercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSArray<NSString *> *parts = [trimmed componentsSeparatedByString:@"-"];
+    if (parts.count != 3 || ![parts[0] isEqualToString:@"FB"]) {
+        return NO;
+    }
+
+    NSScanner *scanner = [NSScanner scannerWithString:parts[1]];
+    unsigned long long expVal = 0;
+    if (![scanner scanHexLongLong:&expVal] || expVal == 0) {
+        return NO;
+    }
+
+    NSTimeInterval expInterval = (NSTimeInterval)expVal;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now >= expInterval) {
+        return NO;
+    }
+
+    if (expInterval > now + (31.0 * 24.0 * 60.0 * 60.0)) {
+        return NO;
+    }
+
+    NSString *expectedKey = FBGenerateKeyForUserId(userId, expInterval);
+    if (![trimmed isEqualToString:expectedKey]) {
+        return NO;
+    }
+
+    if (outExpiresAt) {
+        *outExpiresAt = expInterval;
+    }
+    return YES;
+}
+
+#pragma mark - Gestor de Licencia por ID
+
+@interface FogongIdLicenseStore : NSObject
 + (NSUserDefaults *)prefs;
-+ (BOOL)isEnabled:(NSString *)key;
-+ (void)setEnabled:(BOOL)enabled forKey:(NSString *)key;
-+ (NSArray<PatchItem *> *)allPatches;
++ (NSString *)userId;
++ (BOOL)isLicenseActive;
++ (NSInteger)remainingDays;
++ (void)activateKey:(NSString *)key completion:(void (^)(BOOL ok, NSString *msg))completion;
++ (void)revokeAccess;
 @end
 
-@implementation PatchStore
+@implementation FogongIdLicenseStore
 
 + (NSUserDefaults *)prefs {
     static NSUserDefaults *defaults;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        defaults = [[NSUserDefaults alloc] initWithSuiteName:kPatchDefaultsDomain] ?: [NSUserDefaults standardUserDefaults];
+        defaults = [[NSUserDefaults alloc] initWithSuiteName:kFBPrefsDomain] ?: [NSUserDefaults standardUserDefaults];
     });
     return defaults;
 }
 
-+ (BOOL)isEnabled:(NSString *)key {
-    return [[self prefs] boolForKey:key];
-}
++ (NSString *)userId {
+    NSString *existing = [[self prefs] stringForKey:kFBUserIdKey];
+    if (existing.length > 0) {
+        return existing;
+    }
 
-+ (void)setEnabled:(BOOL)enabled forKey:(NSString *)key {
-    [[self prefs] setBool:enabled forKey:key];
+    NSString *raw = [[[NSUUID UUID] UUIDString] stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    NSString *shortCode = [raw substringToIndex:8];
+    NSString *generatedId = [NSString stringWithFormat:@"FB-%@", [shortCode uppercaseString]];
+
+    [[self prefs] setObject:generatedId forKey:kFBUserIdKey];
     [[self prefs] synchronize];
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"LockPatchDidChangeNotification"
-                                                        object:nil
-                                                      userInfo:@{@"key": key, @"enabled": @(enabled)}];
+    return generatedId;
 }
 
-+ (NSArray<PatchItem *> *)allPatches {
-    return @[
-        [PatchItem itemWithTitle:@"TEXT BOOM" key:@"patch_text_boom" subtitle:@"Filtro / límite de carga de texto masivo"],
-        [PatchItem itemWithTitle:@"QUOTED WAK1NG" key:@"patch_quoted_waking" subtitle:@"Control de citas anidadas profundas"],
-        [PatchItem itemWithTitle:@"CREATION GRUPO OFF" key:@"patch_group_create_off" subtitle:@"Bloqueo local de creación de grupos"],
-        [PatchItem itemWithTitle:@"GRUPO SUSPEND (VISUAL)" key:@"patch_group_suspend_visual" subtitle:@"Indicador visual de estado suspendido"],
-        [PatchItem itemWithTitle:@"ANTICRASH ESTADO" key:@"patch_anticrash_status" subtitle:@"Saneamiento de cadenas en estados"],
-        [PatchItem itemWithTitle:@"ANTI-MENSAJES (GHOST)" key:@"patch_anti_ghost" subtitle:@"Detección de mensajes sin remitente/payload"],
-        [PatchItem itemWithTitle:@"INMUNE V1 (TRABA BOT)" key:@"patch_immune_v1" subtitle:@"Protección contra payloads repetitivos"],
-        [PatchItem itemWithTitle:@"ANTI-VERSION 1 (ACTIVAR)" key:@"patch_antiversion_1" subtitle:@"Bloqueo de avisos de versión obsoleta"],
-        [PatchItem itemWithTitle:@"ANTI-VERSION 2 (ACTIVAR)" key:@"patch_antiversion_2" subtitle:@"Bypass secundario de verificación de build"],
-        [PatchItem itemWithTitle:@"MENSAJES FANTASMA" key:@"patch_ghost_messages" subtitle:@"Ocultar / marcar mensajes especiales"],
-        [PatchItem itemWithTitle:@"IMMUNE DOCUMENT" key:@"patch_immune_doc" subtitle:@"Validación de tamaño/MIME en documentos"],
-        [PatchItem itemWithTitle:@"77 SUPICIOUS LINK" key:@"patch_suspicious_link" subtitle:@"Alerta ante enlaces sospechosos o acortados"],
-        [PatchItem itemWithTitle:@"SCREENSHOT FOTO (1VEZ)" key:@"patch_screenshot_1vez" subtitle:@"Alerta al detectar captura de pantalla"],
-        [PatchItem itemWithTitle:@"IMMUNE VIDEO CRASH" key:@"patch_immune_video" subtitle:@"Validación de metadatos de video"]
-    ];
++ (BOOL)isLicenseActive {
+    if (![[self prefs] boolForKey:kFBUnlockedKey]) {
+        return NO;
+    }
+    NSTimeInterval exp = [[self prefs] doubleForKey:kFBExpiresAtKey];
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (exp <= 0 || now >= exp) {
+        [[self prefs] setBool:NO forKey:kFBUnlockedKey];
+        [[self prefs] synchronize];
+        return NO;
+    }
+    return YES;
+}
+
++ (NSInteger)remainingDays {
+    if (![self isLicenseActive]) return 0;
+    NSTimeInterval exp = [[self prefs] doubleForKey:kFBExpiresAtKey];
+    NSTimeInterval diff = exp - [[NSDate date] timeIntervalSince1970];
+    if (diff <= 0) return 0;
+    return MAX(1, (NSInteger)ceil(diff / (24.0 * 60.0 * 60.0)));
+}
+
++ (void)revokeAccess {
+    [[self prefs] setBool:NO forKey:kFBUnlockedKey];
+    [[self prefs] removeObjectForKey:kFBActivatedKey];
+    [[self prefs] removeObjectForKey:kFBExpiresAtKey];
+    [[self prefs] synchronize];
+}
+
++ (void)activateKey:(NSString *)key completion:(void (^)(BOOL ok, NSString *msg))completion {
+    NSString *uid = [self userId];
+    NSString *cleanKey = [[key uppercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    if (cleanKey.length == 0) {
+        completion(NO, @"Escribe la key asignada a tu ID.");
+        return;
+    }
+
+    NSTimeInterval verifiedExp = 0;
+    BOOL cryptoOk = FBValidateKeyForUserId(cleanKey, uid, &verifiedExp);
+
+    if (!cryptoOk) {
+        completion(NO, @"Key inválida para este ID o vencida.");
+        return;
+    }
+
+    if (kFBVerifyEndpoint.length > 0) {
+        NSURL *url = [NSURL URLWithString:kFBVerifyEndpoint];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        req.HTTPMethod = @"POST";
+        req.timeoutInterval = 10.0;
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+
+        NSDictionary *body = @{
+            @"user_id": uid,
+            @"key": cleanKey,
+            @"expires_at": @((long long)verifiedExp)
+        };
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+        [[[NSURLSession sharedSession] dataTaskWithRequest:req
+                                        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error || !data) {
+                    completion(NO, @"No se pudo verificar con el servidor.");
+                    return;
+                }
+                NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                BOOL allowed = [json[@"valid"] boolValue];
+                NSString *serverMsg = [json[@"message"] isKindOfClass:[NSString class]]
+                    ? json[@"message"]
+                    : (allowed ? @"Key activada por 30 días." : @"Key rechazada por el servidor.");
+
+                if (allowed) {
+                    [[self prefs] setObject:cleanKey forKey:kFBActivatedKey];
+                    [[self prefs] setDouble:verifiedExp forKey:kFBExpiresAtKey];
+                    [[self prefs] setBool:YES forKey:kFBUnlockedKey];
+                    [[self prefs] synchronize];
+                    completion(YES, serverMsg);
+                } else {
+                    completion(NO, serverMsg);
+                }
+            });
+        }] resume];
+        return;
+    }
+
+    [[self prefs] setObject:cleanKey forKey:kFBActivatedKey];
+    [[self prefs] setDouble:verifiedExp forKey:kFBExpiresAtKey];
+    [[self prefs] setBool:YES forKey:kFBUnlockedKey];
+    [[self prefs] synchronize];
+
+    NSInteger days = [self remainingDays];
+    completion(YES, [NSString stringWithFormat:@"Activada para tu ID (%ld días restantes).", (long)days]);
 }
 
 @end
 
-#pragma mark - Controlador Principal del Menú
+#pragma mark - Pantalla "FOGON  BOSS" con ID y Opciones de Key
 
-@interface LockMenuViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
-@property (nonatomic, strong) UITableView *tableView;
-@property (nonatomic, strong) UIView *infoContainer;
-@property (nonatomic, strong) UIStackView *tabBarStack;
-@property (nonatomic, strong) UIButton *patchesTabBtn;
-@property (nonatomic, strong) UIButton *configTabBtn;
-@property (nonatomic, strong) UIButton *profileTabBtn;
-@property (nonatomic, assign) NSInteger selectedTab;
-@property (nonatomic, strong) NSArray<PatchItem *> *patches;
+@interface FogonBossIdLockVC : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) UILabel *idValueLabel;
+@property (nonatomic, strong) UILabel *daysInfoLabel;
+@property (nonatomic, strong) UITextField *keyInput;
+@property (nonatomic, strong) UIButton *activateBtn;
+@property (nonatomic, strong) UIButton *copyIdBtn;
+@property (nonatomic, strong) UIButton *pasteKeyBtn;
+@property (nonatomic, strong) UIButton *adminBtn;
+@property (nonatomic, strong) UILabel *statusLabel;
 @end
 
-@implementation LockMenuViewController
+@implementation FogonBossIdLockVC
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.patches = [PatchStore allPatches];
-    self.selectedTab = 0;
+    self.modalInPresentation = YES;
+    self.view.backgroundColor = [UIColor colorWithRed:0.08 green:0.08 blue:0.09 alpha:1.0];
 
-    UIColor *bgDark = [UIColor colorWithRed:0.08 green:0.08 blue:0.09 alpha:0.98];
-    UIColor *cardDark = [UIColor colorWithRed:0.13 green:0.13 blue:0.14 alpha:1.0];
-    self.view.backgroundColor = bgDark;
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = @"FOGON  BOSS";
+    titleLabel.textColor = [UIColor whiteColor];
+    titleLabel.font = [UIFont systemFontOfSize:34 weight:UIFontWeightBlack];
+    titleLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:titleLabel];
 
-    // Barra superior ("OK", icono central, "+")
-    UIView *topBar = [[UIView alloc] init];
-    topBar.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:topBar];
+    UIView *idCard = [[UIView alloc] init];
+    idCard.translatesAutoresizingMaskIntoConstraints = NO;
+    idCard.backgroundColor = [UIColor colorWithRed:0.13 green:0.13 blue:0.15 alpha:1.0];
+    idCard.layer.cornerRadius = 14;
+    idCard.layer.borderWidth = 1.0;
+    idCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.09].CGColor;
+    [self.view addSubview:idCard];
 
-    UIButton *okBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    okBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [okBtn setTitle:@"OK" forState:UIControlStateNormal];
-    okBtn.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
-    [okBtn setTitleColor:[UIColor colorWithRed:0.35 green:0.65 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
-    [okBtn addTarget:self action:@selector(dismissMenu) forControlEvents:UIControlEventTouchUpInside];
-    [topBar addSubview:okBtn];
+    UILabel *idCaption = [[UILabel alloc] init];
+    idCaption.translatesAutoresizingMaskIntoConstraints = NO;
+    idCaption.text = @"TU ID";
+    idCaption.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    idCaption.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+    idCaption.textAlignment = NSTextAlignmentCenter;
+    [idCard addSubview:idCaption];
 
-    UIImageView *centerIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"scope"]];
-    centerIcon.translatesAutoresizingMaskIntoConstraints = NO;
-    centerIcon.tintColor = [UIColor lightGrayColor];
-    [topBar addSubview:centerIcon];
+    self.idValueLabel = [[UILabel alloc] init];
+    self.idValueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.idValueLabel.text = [FogongIdLicenseStore userId];
+    self.idValueLabel.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
+    self.idValueLabel.font = [UIFont monospacedSystemFontOfSize:20 weight:UIFontWeightBold];
+    self.idValueLabel.textAlignment = NSTextAlignmentCenter;
+    [idCard addSubview:self.idValueLabel];
 
-    UIButton *addBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    addBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [addBtn setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
-    addBtn.tintColor = [UIColor colorWithRed:0.35 green:0.65 blue:1.0 alpha:1.0];
-    [addBtn addTarget:self action:@selector(resetAllPatches) forControlEvents:UIControlEventTouchUpInside];
-    [topBar addSubview:addBtn];
+    self.copyIdBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.copyIdBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.copyIdBtn setTitle:@"Copiar ID" forState:UIControlStateNormal];
+    [self.copyIdBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.copyIdBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.copyIdBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.24 alpha:1.0];
+    self.copyIdBtn.layer.cornerRadius = 8;
+    [self.copyIdBtn addTarget:self action:@selector(copyIdTapped) forControlEvents:UIControlEventTouchUpInside];
+    [idCard addSubview:self.copyIdBtn];
 
-    // Título grande "Patches"
-    UILabel *headerTitle = [[UILabel alloc] init];
-    headerTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    headerTitle.text = @"Patches";
-    headerTitle.font = [UIFont systemFontOfSize:34 weight:UIFontWeightBold];
-    headerTitle.textColor = [UIColor whiteColor];
-    [self.view addSubview:headerTitle];
+    self.daysInfoLabel = [[UILabel alloc] init];
+    self.daysInfoLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.daysInfoLabel.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
+    self.daysInfoLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.daysInfoLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:self.daysInfoLabel];
 
-    // Tabla de patches
-    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.tableView.backgroundColor = [UIColor clearColor];
-    self.tableView.separatorColor = [UIColor colorWithWhite:1.0 alpha:0.08];
-    self.tableView.dataSource = self;
-    self.tableView.delegate = self;
-    self.tableView.rowHeight = 58.0;
-    [self.view addSubview:self.tableView];
+    self.keyInput = [[UITextField alloc] init];
+    self.keyInput.translatesAutoresizingMaskIntoConstraints = NO;
+    self.keyInput.backgroundColor = [UIColor colorWithRed:0.14 green:0.14 blue:0.16 alpha:1.0];
+    self.keyInput.textColor = [UIColor whiteColor];
+    self.keyInput.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"Pon tu key aquí"
+                                                                      attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.45 alpha:1.0]}];
+    self.keyInput.layer.cornerRadius = 12;
+    self.keyInput.layer.borderWidth = 1.0;
+    self.keyInput.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+    self.keyInput.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.keyInput.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    self.keyInput.returnKeyType = UIReturnKeyDone;
+    self.keyInput.delegate = self;
 
-    // Contenedor secundario para Configuraciones / Perfil
-    self.infoContainer = [[UIView alloc] init];
-    self.infoContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    self.infoContainer.hidden = YES;
-    [self.view addSubview:self.infoContainer];
+    UIView *leftPad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 1)];
+    self.keyInput.leftView = leftPad;
+    self.keyInput.leftViewMode = UITextFieldViewModeAlways;
+    [self.view addSubview:self.keyInput];
 
-    // Tab bar inferior (Patches / Configuraciones / Perfil)
-    self.tabBarStack = [[UIStackView alloc] init];
-    self.tabBarStack.translatesAutoresizingMaskIntoConstraints = NO;
-    self.tabBarStack.axis = UILayoutConstraintAxisHorizontal;
-    self.tabBarStack.distribution = UIStackViewDistributionFillEqually;
-    self.tabBarStack.backgroundColor = cardDark;
-    self.tabBarStack.layer.cornerRadius = 18;
-    self.tabBarStack.layer.masksToBounds = YES;
-    [self.view addSubview:self.tabBarStack];
+    self.activateBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.activateBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.activateBtn setTitle:@"Activar Key (30 días)" forState:UIControlStateNormal];
+    [self.activateBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.activateBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    self.activateBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.35 alpha:1.0];
+    self.activateBtn.layer.cornerRadius = 12;
+    [self.activateBtn addTarget:self action:@selector(activateKeyTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.activateBtn];
 
-    self.patchesTabBtn = [self makeTabButtonWithTitle:@"Patches" systemImage:@"wrench.and.screwdriver" tag:0];
-    self.configTabBtn  = [self makeTabButtonWithTitle:@"Configuraciones" systemImage:@"gearshape" tag:1];
-    self.profileTabBtn = [self makeTabButtonWithTitle:@"Perfil" systemImage:@"person.crop.circle" tag:2];
+    UIStackView *actionsRow = [[UIStackView alloc] init];
+    actionsRow.translatesAutoresizingMaskIntoConstraints = NO;
+    actionsRow.axis = UILayoutConstraintAxisHorizontal;
+    actionsRow.distribution = UIStackViewDistributionFillEqually;
+    actionsRow.spacing = 12;
+    [self.view addSubview:actionsRow];
 
-    [self.tabBarStack addArrangedSubview:self.patchesTabBtn];
-    [self.tabBarStack addArrangedSubview:self.configTabBtn];
-    [self.tabBarStack addArrangedSubview:self.profileTabBtn];
+    self.pasteKeyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.pasteKeyBtn setTitle:@"Pegar Key" forState:UIControlStateNormal];
+    [self.pasteKeyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.pasteKeyBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.pasteKeyBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
+    self.pasteKeyBtn.layer.cornerRadius = 12;
+    [self.pasteKeyBtn addTarget:self action:@selector(pasteKeyTapped) forControlEvents:UIControlEventTouchUpInside];
 
-    [NSLayoutConstraint activateConstraints:@[
-        [topBar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
-        [topBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
-        [topBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
-        [topBar.heightAnchor constraintEqualToConstant:36],
+    self.adminBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.adminBtn setTitle:@"Admin" forState:UIControlStateNormal];
+    [self.adminBtn setTitleColor:[UIColor colorWithRed:0.45 green:0.72 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
+    self.adminBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.adminBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.19 alpha:1.0];
+    self.adminBtn.layer.cornerRadius = 12;
+    [self.adminBtn addTarget:self action:@selector(adminTapped) forControlEvents:UIControlEventTouchUpInside];
 
-        [okBtn.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor],
-        [okBtn.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+    [actionsRow addArrangedSubview:self.pasteKeyBtn];
+    [actionsRow addArrangedSubview:self.adminBtn];
 
-        [centerIcon.centerXAnchor constraintEqualToAnchor:topBar.centerXAnchor],
-        [centerIcon.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-        [centerIcon.widthAnchor constraintEqualToConstant:22],
-        [centerIcon.heightAnchor constraintEqualToConstant:22],
-
-        [addBtn.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor],
-        [addBtn.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
-
-        [headerTitle.topAnchor constraintEqualToAnchor:topBar.bottomAnchor constant:10],
-        [headerTitle.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:18],
-        [headerTitle.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-18],
-
-        [self.tableView.topAnchor constraintEqualToAnchor:headerTitle.bottomAnchor constant:12],
-        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
-        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.tabBarStack.topAnchor constant:-12],
-
-        [self.infoContainer.topAnchor constraintEqualToAnchor:headerTitle.bottomAnchor constant:16],
-        [self.infoContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:18],
-        [self.infoContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-18],
-        [self.infoContainer.bottomAnchor constraintEqualToAnchor:self.tabBarStack.topAnchor constant:-16],
-
-        [self.tabBarStack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
-        [self.tabBarStack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
-        [self.tabBarStack.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8],
-        [self.tabBarStack.heightAnchor constraintEqualToConstant:62]
-    ]];
-
-    [self updateTabSelection];
-}
-
-- (UIButton *)makeTabButtonWithTitle:(NSString *)title systemImage:(NSString *)iconName tag:(NSInteger)tag {
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-    btn.tag = tag;
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
-    UIImage *img = [[UIImage systemImageNamed:iconName withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 3;
-    stack.userInteractionEnabled = NO;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIImageView *iv = [[UIImageView alloc] initWithImage:img];
-    iv.tag = 101;
-    UILabel *lbl = [[UILabel alloc] init];
-    lbl.tag = 102;
-    lbl.text = title;
-    lbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-
-    [stack addArrangedSubview:iv];
-    [stack addArrangedSubview:lbl];
-    [btn addSubview:stack];
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusLabel.text = @"";
+    self.statusLabel.textColor = [UIColor lightGrayColor];
+    self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.numberOfLines = 0;
+    [self.view addSubview:self.statusLabel];
 
     [NSLayoutConstraint activateConstraints:@[
-        [stack.centerXAnchor constraintEqualToAnchor:btn.centerXAnchor],
-        [stack.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor]
+        [titleLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:54],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [titleLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+
+        [idCard.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:22],
+        [idCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [idCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [idCard.heightAnchor constraintEqualToConstant:104],
+
+        [idCaption.topAnchor constraintEqualToAnchor:idCard.topAnchor constant:10],
+        [idCaption.centerXAnchor constraintEqualToAnchor:idCard.centerXAnchor],
+
+        [self.idValueLabel.topAnchor constraintEqualToAnchor:idCaption.bottomAnchor constant:4],
+        [self.idValueLabel.centerXAnchor constraintEqualToAnchor:idCard.centerXAnchor],
+
+        [self.copyIdBtn.topAnchor constraintEqualToAnchor:self.idValueLabel.bottomAnchor constant:8],
+        [self.copyIdBtn.centerXAnchor constraintEqualToAnchor:idCard.centerXAnchor],
+        [self.copyIdBtn.widthAnchor constraintEqualToConstant:110],
+        [self.copyIdBtn.heightAnchor constraintEqualToConstant:28],
+
+        [self.daysInfoLabel.topAnchor constraintEqualToAnchor:idCard.bottomAnchor constant:12],
+        [self.daysInfoLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [self.daysInfoLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+
+        [self.keyInput.topAnchor constraintEqualToAnchor:self.daysInfoLabel.bottomAnchor constant:14],
+        [self.keyInput.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [self.keyInput.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [self.keyInput.heightAnchor constraintEqualToConstant:48],
+
+        [self.activateBtn.topAnchor constraintEqualToAnchor:self.keyInput.bottomAnchor constant:14],
+        [self.activateBtn.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [self.activateBtn.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [self.activateBtn.heightAnchor constraintEqualToConstant:48],
+
+        [actionsRow.topAnchor constraintEqualToAnchor:self.activateBtn.bottomAnchor constant:12],
+        [actionsRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [actionsRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [actionsRow.heightAnchor constraintEqualToConstant:44],
+
+        [self.statusLabel.topAnchor constraintEqualToAnchor:actionsRow.bottomAnchor constant:14],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24]
     ]];
 
-    [btn addTarget:self action:@selector(tabTapped:) forControlEvents:UIControlEventTouchUpInside];
-    return btn;
+    [self updateDaysLabel];
 }
 
-- (void)tabTapped:(UIButton *)sender {
-    self.selectedTab = sender.tag;
-    [self updateTabSelection];
-}
-
-- (void)updateTabSelection {
-    NSArray<UIButton *> *tabs = @[self.patchesTabBtn, self.configTabBtn, self.profileTabBtn];
-    UIColor *activeColor = [UIColor colorWithRed:0.35 green:0.65 blue:1.0 alpha:1.0];
-    UIColor *inactiveColor = [UIColor colorWithWhite:0.58 alpha:1.0];
-
-    for (UIButton *btn in tabs) {
-        BOOL active = (btn.tag == self.selectedTab);
-        UIImageView *iv = [btn viewWithTag:101];
-        UILabel *lbl = [btn viewWithTag:102];
-        iv.tintColor = active ? activeColor : inactiveColor;
-        lbl.textColor = active ? activeColor : inactiveColor;
-    }
-
-    self.tableView.hidden = (self.selectedTab != 0);
-    self.infoContainer.hidden = (self.selectedTab == 0);
-
-    for (UIView *sub in self.infoContainer.subviews) {
-        [sub removeFromSuperview];
-    }
-
-    if (self.selectedTab == 1) {
-        [self buildConfigView];
-    } else if (self.selectedTab == 2) {
-        [self buildProfileView];
-    }
-}
-
-- (void)buildConfigView {
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 12, self.infoContainer.bounds.size.width, 140)];
-    lbl.numberOfLines = 0;
-    lbl.textColor = [UIColor lightGrayColor];
-    lbl.font = [UIFont systemFontOfSize:15];
-    NSInteger activeCount = 0;
-    for (PatchItem *p in self.patches) {
-        if ([PatchStore isEnabled:p.key]) activeCount++;
-    }
-    lbl.text = [NSString stringWithFormat:@"Estado de persistencia: NSUserDefaults activo\nDominio: %@\nPatches activos: %ld de %lu",
-                kPatchDefaultsDomain, (long)activeCount, (unsigned long)self.patches.count];
-    [self.infoContainer addSubview:lbl];
-}
-
-- (void)buildProfileView {
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 12, self.infoContainer.bounds.size.width, 120)];
-    lbl.numberOfLines = 0;
-    lbl.textColor = [UIColor lightGrayColor];
-    lbl.font = [UIFont systemFontOfSize:15];
-    lbl.text = @"Perfil: Local Session\nModo: Dylib Runtime\nAtajo de apertura: 3 dedos (2 toques)";
-    [self.infoContainer addSubview:lbl];
-}
-
-- (void)resetAllPatches {
-    for (PatchItem *item in self.patches) {
-        [PatchStore setEnabled:NO forKey:item.key];
-    }
-    [self.tableView reloadData];
-}
-
-- (void)dismissMenu {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-#pragma mark - UITableViewDataSource
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return self.patches.count;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    static NSString *cellId = @"PatchCell";
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
-    UISwitch *toggle = nil;
-
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellId];
-        cell.backgroundColor = [UIColor clearColor];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-
-        UIImageView *puzzle = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"puzzlepiece.extension.fill"]];
-        puzzle.tintColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-        puzzle.frame = CGRectMake(0, 0, 22, 22);
-        puzzle.contentMode = UIViewContentModeScaleAspectFit;
-        cell.imageView.image = puzzle.image;
-        cell.imageView.tintColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-
-        cell.textLabel.textColor = [UIColor whiteColor];
-        cell.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-
-        cell.detailTextLabel.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:11];
-
-        toggle = [[UISwitch alloc] init];
-        toggle.onTintColor = [UIColor colorWithRed:0.20 green:0.78 blue:0.35 alpha:1.0];
-        toggle.thumbTintColor = [UIColor whiteColor];
-        [toggle addTarget:self action:@selector(switchToggled:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
+- (void)updateDaysLabel {
+    NSInteger left = [FogongIdLicenseStore remainingDays];
+    if (left > 0) {
+        self.daysInfoLabel.text = [NSString stringWithFormat:@"Vigencia activa: %ld días restantes (1 mes)", (long)left];
     } else {
-        toggle = (UISwitch *)cell.accessoryView;
+        self.daysInfoLabel.text = @"Duración al activar: 30 días (1 mes) • Ligada a tu ID";
     }
-
-    PatchItem *item = self.patches[indexPath.row];
-    cell.textLabel.text = [NSString stringWithFormat:@"• %@", item.title];
-    cell.detailTextLabel.text = item.subtitle;
-    toggle.tag = indexPath.row;
-    toggle.on = [PatchStore isEnabled:item.key];
-
-    return cell;
 }
 
-- (void)switchToggled:(UISwitch *)sender {
-    PatchItem *item = self.patches[sender.tag];
-    [PatchStore setEnabled:sender.isOn forKey:item.key];
+- (void)copyIdTapped {
+    [UIPasteboard generalPasteboard].string = [FogongIdLicenseStore userId];
+    self.statusLabel.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
+    self.statusLabel.text = @"Tu ID fue copiado al portapapeles.";
+}
+
+- (void)pasteKeyTapped {
+    NSString *clip = [UIPasteboard generalPasteboard].string ?: @"";
+    if (clip.length > 0) {
+        self.keyInput.text = [clip stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        self.statusLabel.textColor = [UIColor lightGrayColor];
+        self.statusLabel.text = @"Key pegada.";
+    } else {
+        self.statusLabel.textColor = [UIColor systemRedColor];
+        self.statusLabel.text = @"Portapapeles vacío.";
+    }
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    [self activateKeyTapped];
+    return YES;
+}
+
+- (void)activateKeyTapped {
+    NSString *typed = self.keyInput.text ?: @"";
+    self.activateBtn.enabled = NO;
+    self.statusLabel.textColor = [UIColor lightGrayColor];
+    self.statusLabel.text = @"Verificando key para tu ID...";
+
+    __weak typeof(self) weakSelf = self;
+    [FogongIdLicenseStore activateKey:typed completion:^(BOOL ok, NSString *msg) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.activateBtn.enabled = YES;
+        [strongSelf updateDaysLabel];
+
+        if (ok) {
+            strongSelf.statusLabel.textColor = [UIColor systemGreenColor];
+            strongSelf.statusLabel.text = msg;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [strongSelf dismissViewControllerAnimated:YES completion:nil];
+            });
+        } else {
+            strongSelf.statusLabel.textColor = [UIColor systemRedColor];
+            strongSelf.statusLabel.text = msg;
+        }
+    }];
+}
+
+- (void)adminTapped {
+    UIAlertController *pinAlert = [UIAlertController alertControllerWithTitle:@"Admin • FOGON  BOSS"
+                                                                    message:@"Ingresa tu PIN para generar o revocar keys:"
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    [pinAlert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+        tf.placeholder = @"PIN";
+        tf.secureTextEntry = YES;
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+
+    [pinAlert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    [pinAlert addAction:[UIAlertAction actionWithTitle:@"Entrar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        NSString *pin = pinAlert.textFields.firstObject.text ?: @"";
+        if ([pin isEqualToString:kFBAdminPin]) {
+            [self presentAdminGenerator];
+        } else {
+            self.statusLabel.textColor = [UIColor systemRedColor];
+            self.statusLabel.text = @"PIN incorrecto.";
+        }
+    }]];
+
+    [self presentViewController:pinAlert animated:YES completion:nil];
+}
+
+- (void)presentAdminGenerator {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Generador por ID (30 días)"
+                                                                 message:@"Genera una key válida SOLO para el ID indicado:"
+                                                          preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Generar Key para ESTE ID (30 días)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        NSTimeInterval exp = [[NSDate date] timeIntervalSince1970] + kFBMonthSeconds;
+        NSString *key = FBGenerateKeyForUserId([FogongIdLicenseStore userId], exp);
+        [UIPasteboard generalPasteboard].string = key;
+        self.keyInput.text = key;
+        self.statusLabel.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
+        self.statusLabel.text = [NSString stringWithFormat:@"Key generada y copiada:\n%@", key];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Generar Key para OTRO ID (30 días)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        UIAlertController *idPrompt = [UIAlertController alertControllerWithTitle:@"ID del Usuario"
+                                                                        message:@"Pega o escribe el ID (ej: FB-8K3M9P2Q):"
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+        [idPrompt addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+            tf.placeholder = @"FB-XXXXXXXX";
+            tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        }];
+        [idPrompt addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+        [idPrompt addAction:[UIAlertAction actionWithTitle:@"Generar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull act) {
+            NSString *targetId = idPrompt.textFields.firstObject.text ?: @"";
+            if (targetId.length > 0) {
+                NSTimeInterval exp = [[NSDate date] timeIntervalSince1970] + kFBMonthSeconds;
+                NSString *key = FBGenerateKeyForUserId(targetId, exp);
+                [UIPasteboard generalPasteboard].string = key;
+                self.statusLabel.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
+                self.statusLabel.text = [NSString stringWithFormat:@"Key para %@ copiada:\n%@", targetId, key];
+            }
+        }]];
+        [self presentViewController:idPrompt animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Revocar Acceso Actual" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+        [FogongIdLicenseStore revokeAccess];
+        [self updateDaysLabel];
+        self.statusLabel.textColor = [UIColor systemRedColor];
+        self.statusLabel.text = @"Acceso revocado.";
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end
 
-#pragma mark - Activador Real en Tiempo de Ejecución (Dylib Constructor)
+#pragma mark - Activación al Abrir la App
 
-static UIViewController *TopPresentedController(void) {
-    UIWindow *keyWindow = nil;
-    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            for (UIWindow *w in scene.windows) {
+static UIViewController *FBTopVC(void) {
+    UIWindow *win = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
                 if (w.isKeyWindow) {
-                    keyWindow = w;
+                    win = w;
                     break;
                 }
             }
+            if (!win) win = ws.windows.firstObject;
         }
     }
-    UIViewController *top = keyWindow.rootViewController;
+    UIViewController *top = win.rootViewController;
     while (top.presentedViewController) {
         top = top.presentedViewController;
     }
     return top;
 }
 
-static void PresentLockMenu(void) {
-    UIViewController *top = TopPresentedController();
-    if (!top || [top isKindOfClass:[LockMenuViewController class]]) return;
-    LockMenuViewController *vc = [[LockMenuViewController alloc] init];
-    vc.modalPresentationStyle = UIModalPresentationPageSheet;
-    [top presentViewController:vc animated:YES completion:nil];
+static void PresentFogonBossIfLocked(void) {
+    if ([FogongIdLicenseStore isLicenseActive]) return;
+    UIViewController *top = FBTopVC();
+    if (!top || [top isKindOfClass:[FogonBossIdLockVC class]]) return;
+
+    FogonBossIdLockVC *vc = [[FogonBossIdLockVC alloc] init];
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [top presentViewController:vc animated:NO completion:nil];
 }
 
 __attribute__((constructor))
-static void LockDylibInit(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // Ejemplo real de iOS: detectar captura de pantalla cuando el patch está activo
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationUserDidTakeScreenshotNotification
-                                                          object:nil
-                                                           queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification * _Nonnull note) {
-            if ([PatchStore isEnabled:@"patch_screenshot_1vez"]) {
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"SCREENSHOT FOTO (1VEZ)"
-                                                                                message:@"Se detectó una captura de pantalla con el patch activo."
-                                                                         preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                [TopPresentedController() presentViewController:alert animated:YES completion:nil];
-            }
-        }];
-    });
+static void FogonBossIdInit(void) {
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        PresentFogonBossIfLocked();
+    }];
 }
