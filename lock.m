@@ -45,6 +45,7 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
 + (NSUserDefaults *)d;
 + (NSString *)uid;
 + (BOOL)active;
++ (NSTimeInterval)expiresAt;
 + (NSInteger)days;
 + (void)revoke;
 + (BOOL)activate:(NSString *)k msg:(NSString **)msg;
@@ -76,6 +77,9 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
     }
     return YES;
 }
++ (NSTimeInterval)expiresAt {
+    return [[self d] doubleForKey:kFBExpKey];
+}
 + (NSInteger)days {
     if (![self active]) return 0;
     NSTimeInterval diff = [[self d] doubleForKey:kFBExpKey] - [[NSDate date] timeIntervalSince1970];
@@ -104,12 +108,15 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
 @property (nonatomic, strong) UIView *box;
 @property (nonatomic, strong) UILabel *idLbl;
 @property (nonatomic, strong) UILabel *daysLbl;
+@property (nonatomic, strong) UILabel *timerLbl;
+@property (nonatomic, strong) UILabel *expDateLbl;
 @property (nonatomic, strong) UITextField *tfKey;
 @property (nonatomic, strong) UIButton *btnAct;
 @property (nonatomic, strong) UIButton *btnCopy;
 @property (nonatomic, strong) UIButton *btnPaste;
 @property (nonatomic, strong) UIButton *btnAdmin;
 @property (nonatomic, strong) UILabel *stLbl;
+@property (nonatomic, strong) NSTimer *countdownTimer;
 @end
 
 @implementation FBLockVC
@@ -148,6 +155,22 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
     self.daysLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     self.daysLbl.textAlignment = NSTextAlignmentCenter;
     [self.box addSubview:self.daysLbl];
+
+    self.timerLbl = [[UILabel alloc] init];
+    self.timerLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.timerLbl.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:0.56 alpha:1.0];
+    self.timerLbl.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightBold];
+    self.timerLbl.textAlignment = NSTextAlignmentCenter;
+    self.timerLbl.numberOfLines = 0;
+    [self.box addSubview:self.timerLbl];
+
+    self.expDateLbl = [[UILabel alloc] init];
+    self.expDateLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.expDateLbl.textColor = [UIColor colorWithWhite:0.60 alpha:1.0];
+    self.expDateLbl.font = [UIFont systemFontOfSize:10 weight:UIFontWeightRegular];
+    self.expDateLbl.textAlignment = NSTextAlignmentCenter;
+    self.expDateLbl.numberOfLines = 0;
+    [self.box addSubview:self.expDateLbl];
 
     self.tfKey = [[UITextField alloc] init];
     self.tfKey.translatesAutoresizingMaskIntoConstraints = NO;
@@ -196,190 +219,4 @@ static BOOL FBCheckKey(NSString *key, NSString *uid, NSTimeInterval *outExp) {
     self.btnAdmin = [UIButton buttonWithType:UIButtonTypeSystem];
     self.btnAdmin.translatesAutoresizingMaskIntoConstraints = NO;
     [self.btnAdmin setTitle:@"Admin" forState:UIControlStateNormal];
-    [self.btnAdmin setTitleColor:[UIColor colorWithRed:0.45 green:0.72 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
-    self.btnAdmin.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    self.btnAdmin.backgroundColor = [UIColor colorWithRed:0.20 green:0.20 blue:0.24 alpha:1.0];
-    self.btnAdmin.layer.cornerRadius = 8;
-    [self.btnAdmin addTarget:self action:@selector(doAdmin) forControlEvents:UIControlEventTouchUpInside];
-    [self.box addSubview:self.btnAdmin];
-
-    self.stLbl = [[UILabel alloc] init];
-    self.stLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    self.stLbl.textColor = [UIColor lightGrayColor];
-    self.stLbl.font = [UIFont systemFontOfSize:11];
-    self.stLbl.textAlignment = NSTextAlignmentCenter;
-    self.stLbl.numberOfLines = 0;
-    [self.box addSubview:self.stLbl];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [self.box.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [self.box.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [self.box.widthAnchor constraintEqualToConstant:300],
-
-        [t.topAnchor constraintEqualToAnchor:self.box.topAnchor constant:16],
-        [t.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [t.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-
-        [self.idLbl.topAnchor constraintEqualToAnchor:t.bottomAnchor constant:6],
-        [self.idLbl.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [self.idLbl.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-
-        [self.daysLbl.topAnchor constraintEqualToAnchor:self.idLbl.bottomAnchor constant:3],
-        [self.daysLbl.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [self.daysLbl.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-
-        [self.tfKey.topAnchor constraintEqualToAnchor:self.daysLbl.bottomAnchor constant:10],
-        [self.tfKey.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [self.tfKey.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-        [self.tfKey.heightAnchor constraintEqualToConstant:38],
-
-        [self.btnAct.topAnchor constraintEqualToAnchor:self.tfKey.bottomAnchor constant:10],
-        [self.btnAct.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [self.btnAct.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-        [self.btnAct.heightAnchor constraintEqualToConstant:38],
-
-        [self.btnCopy.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:8],
-        [self.btnCopy.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [self.btnCopy.widthAnchor constraintEqualToAnchor:self.btnPaste.widthAnchor],
-        [self.btnCopy.heightAnchor constraintEqualToConstant:32],
-
-        [self.btnPaste.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:8],
-        [self.btnPaste.leadingAnchor constraintEqualToAnchor:self.btnCopy.trailingAnchor constant:8],
-        [self.btnPaste.widthAnchor constraintEqualToAnchor:self.btnAdmin.widthAnchor],
-        [self.btnPaste.heightAnchor constraintEqualToConstant:32],
-
-        [self.btnAdmin.topAnchor constraintEqualToAnchor:self.btnAct.bottomAnchor constant:8],
-        [self.btnAdmin.leadingAnchor constraintEqualToAnchor:self.btnPaste.trailingAnchor constant:8],
-        [self.btnAdmin.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-        [self.btnAdmin.heightAnchor constraintEqualToConstant:32],
-
-        [self.stLbl.topAnchor constraintEqualToAnchor:self.btnCopy.bottomAnchor constant:8],
-        [self.stLbl.leadingAnchor constraintEqualToAnchor:self.box.leadingAnchor constant:14],
-        [self.stLbl.trailingAnchor constraintEqualToAnchor:self.box.trailingAnchor constant:-14],
-        [self.stLbl.bottomAnchor constraintEqualToAnchor:self.box.bottomAnchor constant:-14]
-    ]];
-    [self syncDays];
-}
-
-- (void)syncDays {
-    NSInteger d = [FBLicense days];
-    self.daysLbl.text = d > 0 ? [NSString stringWithFormat:@"Activa: %ld días restantes", (long)d] : @"30 días • Ligada a tu ID";
-}
-
-- (void)doCopy {
-    [UIPasteboard generalPasteboard].string = [FBLicense uid];
-    self.stLbl.textColor = [UIColor colorWithRed:0.35 green:0.82 blue:0.45 alpha:1.0];
-    self.stLbl.text = @"ID copiado.";
-}
-
-- (void)doPaste {
-    NSString *c = [[UIPasteboard generalPasteboard].string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([c length] > 0) {
-        self.tfKey.text = c;
-        self.stLbl.textColor = [UIColor lightGrayColor];
-        self.stLbl.text = @"Key pegada.";
-    }
-}
-
-- (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    [textField resignFirstResponder];
-    [self doAct];
-    return YES;
-}
-
-- (void)doAct {
-    NSString *m = nil;
-    BOOL ok = [FBLicense activate:self.tfKey.text msg:&m];
-    [self syncDays];
-    self.stLbl.textColor = ok ? [UIColor systemGreenColor] : [UIColor systemRedColor];
-    self.stLbl.text = m ?: @"";
-    if (ok) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self dismissViewControllerAnimated:YES completion:nil];
-        });
-    }
-}
-
-- (void)doAdmin {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Admin • FOGON  BOSS" message:@"Ingresa tu PIN:" preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) { tf.placeholder = @"PIN"; tf.secureTextEntry = YES; tf.keyboardType = UIKeyboardTypeNumberPad; }];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Entrar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull act) {
-        if ([a.textFields.firstObject.text isEqualToString:kFBAdminPin]) {
-            UIAlertController *s = [UIAlertController alertControllerWithTitle:@"Generador (30 días)" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-            [s addAction:[UIAlertAction actionWithTitle:@"Key para ESTE ID" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull x) {
-                NSString *k = FBGenKey([FBLicense uid], [[NSDate date] timeIntervalSince1970] + kFB30Days);
-                [UIPasteboard generalPasteboard].string = k;
-                self.tfKey.text = k;
-                self.stLbl.textColor = [UIColor systemGreenColor];
-                self.stLbl.text = [NSString stringWithFormat:@"Copiada:\n%@", k];
-            }]];
-            [s addAction:[UIAlertAction actionWithTitle:@"Key para OTRO ID" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull x) {
-                UIAlertController *p = [UIAlertController alertControllerWithTitle:@"ID Usuario" message:@"FB-XXXXXXXX" preferredStyle:UIAlertControllerStyleAlert];
-                [p addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) { tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters; }];
-                [p addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
-                [p addAction:[UIAlertAction actionWithTitle:@"Generar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull y) {
-                    NSString *tid = p.textFields.firstObject.text;
-                    if ([tid length] > 0) {
-                        NSString *k = FBGenKey(tid, [[NSDate date] timeIntervalSince1970] + kFB30Days);
-                        [UIPasteboard generalPasteboard].string = k;
-                        self.stLbl.textColor = [UIColor systemGreenColor];
-                        self.stLbl.text = [NSString stringWithFormat:@"Key para %@:\n%@", tid, k];
-                    }
-                }]];
-                [self presentViewController:p animated:YES completion:nil];
-            }]];
-            [s addAction:[UIAlertAction actionWithTitle:@"Revocar Acceso" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull x) {
-                [FBLicense revoke];
-                [self syncDays];
-                self.stLbl.textColor = [UIColor systemRedColor];
-                self.stLbl.text = @"Revocado.";
-            }]];
-            [s addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
-            [self presentViewController:s animated:YES completion:nil];
-        } else {
-            self.stLbl.textColor = [UIColor systemRedColor];
-            self.stLbl.text = @"PIN incorrecto.";
-        }
-    }]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-@end
-
-static UIViewController *FBTop(void) {
-    UIWindow *w = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *sc in [[UIApplication sharedApplication] connectedScenes]) {
-            if ([sc isKindOfClass:[UIWindowScene class]] && sc.activationState == UISceneActivationStateForegroundActive) {
-                for (UIWindow *win in [(UIWindowScene *)sc windows]) if ([win isKeyWindow]) { w = win; break; }
-                if (!w) w = [[(UIWindowScene *)sc windows] firstObject];
-                break;
-            }
-        }
-    }
-    if (!w) {
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        w = [[UIApplication sharedApplication] keyWindow] ?: [[[UIApplication sharedApplication] windows] firstObject];
-        #pragma clang diagnostic pop
-    }
-    UIViewController *top = [w rootViewController];
-    while ([top presentedViewController]) top = [top presentedViewController];
-    return top;
-}
-
-static void FBShowLock(void) {
-    if ([FBLicense active]) return;
-    UIViewController *top = FBTop();
-    if (!top || [top isKindOfClass:[FBLockVC class]]) return;
-    FBLockVC *vc = [[FBLockVC alloc] init];
-    [vc setModalPresentationStyle:UIModalPresentationOverCurrentContext];
-    [top presentViewController:vc animated:NO completion:nil];
-}
-
-__attribute__((constructor))
-static void FBInit(void) {
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
-        FBShowLock();
-    }];
-}
+    [self.btnAdmin setTitleColor:[UIColor colorWithRed:0.45 green:0.7
